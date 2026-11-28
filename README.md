@@ -35,7 +35,7 @@
 - `public` 뷰와 `yj_next_inquiry_no()`, `yj_visit_bump()` 는 `service_role`만. RLS는 켜 두고 정책은 없다.
 - 삭제는 `deleted_at`. 행과 Storage 파일은 남긴다. 복구: `UPDATE notion.oem_inquiries_yj SET deleted_at = NULL WHERE notion_page_id = '...'`.
 - 오더번호는 넣을 때 `YYYYMMDD-YJ-` + 문의번호(2자리, KST)로 한 번에 기록한다. 시퀀스가 먼저 올라가고 insert가 실패하면 번호는 빈다.
-- 첨부는 `notion-files/oem_inquiries_yj/<uuid>/<file>` (비공개 버킷 `notion-files`). 업로드가 실패해도 문의는 저장된다.
+- 첨부는 `notion-files/oem_inquiries_yj/<uuid>/<file>` (비공개 버킷 `notion-files`). `files_storage[].path` 는 `notion-files/` 접두사를 붙인 그 키다. 관리자 목록의 `images` 는 `/api/img?path&exp&sig` (HMAC, 약 1시간)이다. `key=` 로는 열리지 않는다. 서명은 `IMG_SIGNING_SECRET` 이 있으면 그 값, 없으면 `ADMIN_KEY` 에서 서버가 만든 키. 헤더 `x-admin-key` 는 그대로 쓸 수 있다. 업로드가 실패해도 문의는 저장된다.
 
 ### 등급 자동 판정
 

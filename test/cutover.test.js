@@ -12,6 +12,7 @@ process.env.ADMIN_KEY = 'admin-test-key';
 process.env.SLACK_WEBHOOK_URL = 'https://hooks.slack.com/services/test';
 delete process.env.META_PIXEL_ID;
 
+const { signImageUrl, verifyImageToken } = await import('../lib/img-sign.js');
 const { authHeaders, downloadObject, normalizeObjectPath, rest, storagePathFromFiles, uploadObject } = await import('../lib/supabase.js');
 const rows = await import('../lib/rows.js');
 const { surveyOk, surveyToken } = await import('../lib/survey.js');
@@ -62,6 +63,21 @@ async function withFetch(fn, run) {
   };
   try { return await run(calls); }
   finally { globalThis.fetch = prev; }
+}
+
+function signedQuery(url) {
+  const u = new URL(url, 'https://yj-order.vercel.app');
+  return { path: u.searchParams.get('path'), exp: u.searchParams.get('exp'), sig: u.searchParams.get('sig') };
+}
+
+function assertSignedImage(url, objectPath) {
+  const u = new URL(url, 'https://yj-order.vercel.app');
+  assert.equal(u.pathname, '/api/img');
+  assert.equal(u.searchParams.get('path'), objectPath);
+  assert.equal(u.searchParams.get('key'), null);
+  assert.equal(u.searchParams.get('url'), null);
+  assert.equal(url.includes('admin-test-key'), false);
+  assert.equal(verifyImageToken(objectPath, u.searchParams.get('exp'), u.searchParams.get('sig')), true);
 }
 
 function walk(dir) {
@@ -182,10 +198,9 @@ test('shape reads migrated columns and does not turn 6.0 into 60', () => {
   assert.equal(order.created, '2026-11-19T11:56:18.000Z');
   assert.equal(order.due, '2026-12-01');
   assert.equal(order.meetDate, '2026-11-24');
-  assert.deepEqual(order.images, [
-    'oem_inquiries_yj/' + PAGE + '/' + FILE,
-    'oem_inquiries_yj/' + PAGE + '/01_b.jpg',
-  ]);
+  assertSignedImage(order.images[0], 'oem_inquiries_yj/' + PAGE + '/' + FILE);
+  assertSignedImage(order.images[1], 'oem_inquiries_yj/' + PAGE + '/01_b.jpg');
+  assert.match(order.images[0], /_______0_IMG_1328\.jpg/);
 });
 
 test('shape falls back to properties when a column is empty', () => {
@@ -495,7 +510,7 @@ test('admin list, stage-date fill, field edit, and soft delete', async () => {
   assert.equal(listed.body.orders[0].no, 6);
   assert.equal(listed.body.orders[0].orderNo, '20261119-YJ-06');
   assert.equal(listed.body.orders[0].moqOk, false);
-  assert.deepEqual(listed.body.orders[0].images, ['oem_inquiries_yj/' + PAGE + '/' + FILE]);
+  assertSignedImage(listed.body.orders[0].images[0], 'oem_inquiries_yj/' + PAGE + '/' + FILE);
 
   const denied = res();
   await ordersHandler({ method: 'GET', headers: {}, query: {} }, denied);
@@ -649,31 +664,34 @@ test('sb_secret_ keys use apikey only; JWT keys also send Bearer', async () => {
   }
 });
 
-test('img proxies a storage object and refuses other hosts', async () => {
+test('img accepts a signed url or the admin header, and rejects key=', async () => {
   const ok = res();
   const bytes = Buffer.from('jpeg-bytes');
+  const path = 'oem_inquiries_yj/' + PAGE + '/00_a.jpg';
+  const jpeg = () => ({
+    ok: true,
+    status: 200,
+    headers: { get: (k) => (String(k).toLowerCase() === 'content-type' ? 'image/jpeg' : null) },
+    text: async () => '',
+    arrayBuffer: async () => Uint8Array.from(bytes).buffer,
+  });
   await withFetch((url, opts) => {
     secretHeaders(opts);
     assert.match(url, /\/storage\/v1\/object\/notion-files\/oem_inquiries_yj\//);
-    return {
-      ok: true,
-      status: 200,
-      headers: { get: (k) => (String(k).toLowerCase() === 'content-type' ? 'image/jpeg' : null) },
-      text: async () => '',
-      arrayBuffer: async () => Uint8Array.from(bytes).buffer,
-    };
+    return jpeg();
   }, async () => {
-    await imgHandler({
-      method: 'GET', query: { key: 'admin-test-key', url: 'oem_inquiries_yj/' + PAGE + '/00_a.jpg' },
-    }, ok);
+    await imgHandler({ method: 'GET', query: signedQuery(signImageUrl(path)), headers: {} }, ok);
   });
   assert.equal(ok.statusCode, 200);
   assert.equal(ok.headers['content-type'], 'image/jpeg');
+  assert.equal(ok.headers['referrer-policy'], 'no-referrer');
   assert.equal(Buffer.compare(ok.body, bytes), 0);
 
   const sniffed = res();
-  await withFetch((url) => {
-    assert.match(decodeURIComponent(url), new RegExp(FILE));
+  const migrated = 'oem_inquiries_yj/' + PAGE + '/' + FILE;
+  await withFetch((url, opts) => {
+    secretHeaders(opts);
+    assert.match(decodeURIComponent(url), /_______0_IMG_1328\.jpg/);
     return {
       ok: true,
       status: 200,
@@ -684,51 +702,86 @@ test('img proxies a storage object and refuses other hosts', async () => {
   }, async () => {
     await imgHandler({
       method: 'GET',
-      query: {
-        key: 'admin-test-key',
-        path: 'notion-files/oem_inquiries_yj/' + PAGE + '/' + FILE,
-      },
+      headers: {},
+      query: signedQuery(signImageUrl(migrated)),
     }, sniffed);
   });
   assert.equal(sniffed.statusCode, 200);
   assert.equal(sniffed.headers['content-type'], 'image/jpeg');
 
   const hosted = res();
-  await withFetch((url) => {
+  await withFetch((url, opts) => {
+    secretHeaders(opts);
     assert.match(url, /\/storage\/v1\/object\/notion-files\/oem_inquiries_yj\//);
-    return {
-      ok: true,
-      status: 200,
-      headers: { get: () => 'image/jpeg' },
-      text: async () => '',
-      arrayBuffer: async () => Uint8Array.from(bytes).buffer,
-    };
+    return jpeg();
   }, async () => {
-    await imgHandler({
-      method: 'GET',
-      query: {
-        key: 'admin-test-key',
-        url: process.env.SUPABASE_URL + '/storage/v1/object/sign/notion-files/oem_inquiries_yj/' + PAGE + '/00_a.jpg?token=abc',
-      },
-    }, hosted);
+    const objectPath = normalizeObjectPath(process.env.SUPABASE_URL + '/storage/v1/object/sign/notion-files/' + path + '?token=abc');
+    await imgHandler({ method: 'GET', headers: {}, query: signedQuery(signImageUrl(objectPath)) }, hosted);
   });
   assert.equal(hosted.statusCode, 200);
 
-  const bad = res();
-  await withFetch(() => { throw new Error('should not fetch'); }, async () => {
+  const viaHeader = res();
+  await withFetch(() => jpeg(), async () => {
     await imgHandler({
-      method: 'GET', query: { key: 'admin-test-key', url: 'https://s3.amazonaws.com/bucket/a.jpg' },
-    }, bad);
+      method: 'GET',
+      headers: { 'x-admin-key': 'admin-test-key' },
+      query: { path },
+    }, viaHeader);
+  });
+  assert.equal(viaHeader.statusCode, 200);
+
+  await withFetch(() => { throw new Error('should not fetch'); }, async () => {
+    const badHost = res();
+    await imgHandler({
+      method: 'GET', headers: {},
+      query: { url: 'https://s3.amazonaws.com/bucket/a.jpg' },
+    }, badHost);
+    assert.equal(badHost.statusCode, 400);
+
     const notion = res();
     await imgHandler({
-      method: 'GET', query: { key: 'admin-test-key', url: 'https://www.notion.so/image.jpg' },
+      method: 'GET', headers: {},
+      query: { url: 'https://www.notion.so/image.jpg' },
     }, notion);
     assert.equal(notion.statusCode, 400);
+
     const other = res();
     await imgHandler({
-      method: 'GET', query: { key: 'admin-test-key', url: 'oem_inquiries_ekint/' + PAGE + '/a.jpg' },
+      method: 'GET', headers: {},
+      query: { path: 'oem_inquiries_ekint/' + PAGE + '/a.jpg' },
     }, other);
     assert.equal(other.statusCode, 400);
+
+    const queryKey = res();
+    await imgHandler({
+      method: 'GET', headers: {},
+      query: { key: 'admin-test-key', path },
+    }, queryKey);
+    assert.equal(queryKey.statusCode, 401);
+
+    const expired = res();
+    await imgHandler({
+      method: 'GET', headers: {},
+      query: signedQuery(signImageUrl(path, Date.now() - 2 * 60 * 60 * 1000)),
+    }, expired);
+    assert.equal(expired.statusCode, 401);
+
+    const forged = signedQuery(signImageUrl(path));
+    forged.sig = forged.sig.replace(/.$/, forged.sig.endsWith('a') ? 'b' : 'a');
+    const tampered = res();
+    await imgHandler({ method: 'GET', headers: {}, query: forged }, tampered);
+    assert.equal(tampered.statusCode, 401);
   });
-  assert.equal(bad.statusCode, 400);
+});
+
+test('admin page uses signed image URLs and a restore confirm', () => {
+  const html = readFileSync(join(process.cwd(), 'admin.html'), 'utf8');
+  const vercel = readFileSync(join(process.cwd(), 'vercel.json'), 'utf8');
+  assert.match(html, /name="referrer" content="no-referrer"/);
+  assert.doesNotMatch(html, /\/api\/img\?key=/);
+  assert.doesNotMatch(html, /노션 휴지통/);
+  assert.match(html, /건을 숨깁니다/);
+  assert.match(html, /복구할 수 있습니다/);
+  assert.match(vercel, /Referrer-Policy/);
+  assert.match(vercel, /no-referrer/);
 });
