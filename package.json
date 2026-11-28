@@ -1,5 +1,8 @@
 {
   "name": "yj-order",
   "type": "module",
-  "private": true
+  "private": true,
+  "scripts": {
+    "test": "node --test --test-concurrency=1"
+  }
 }
