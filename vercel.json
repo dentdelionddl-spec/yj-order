@@ -1,0 +1,10 @@
+{
+  "headers": [
+    {
+      "source": "/admin.html",
+      "headers": [
+        { "key": "Referrer-Policy", "value": "no-referrer" }
+      ]
+    }
+  ]
+}
